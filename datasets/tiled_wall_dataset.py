@@ -33,6 +33,10 @@ if not logger.handlers:
     logger.propagate = False
 
 
+_COLOR_JITTER = T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)
+_BLURS = {k: T.GaussianBlur(kernel_size=k) for k in (3, 5, 7)}
+
+
 class TiledWallDataset(Dataset):
     def __init__(self, img_dir, coco_json, augment=False, transform=None):
         self.img_dir = img_dir
@@ -79,7 +83,11 @@ class TiledWallDataset(Dataset):
         path = os.path.join(self.img_dir, info["file_name"])
         image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
         W, H = image.size
+        if self.augment and random.random() < 0.5:
+            image = _COLOR_JITTER(image)
         image_tensor = self.transform(image) if self.transform else F.to_tensor(image)
+        if self.augment and random.random() < 0.5:
+            image_tensor = _BLURS[random.choice((3, 5, 7))](image_tensor)
 
         anns = self.coco.loadAnns(self.coco.getAnnIds(imgIds=img_id))
 
@@ -133,10 +141,6 @@ class TiledWallDataset(Dataset):
             #     image_tensor = F.vflip(image_tensor)
             #     masks_t = torch.flip(masks_t, dims=[1])
             #     boxes_t[:, [1, 3]] = H - boxes_t[:, [3, 1]]
-            if random.random() < 0.5:
-                image_tensor = T.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)(image_tensor)
-            if random.random() < 0.5:
-                image_tensor = T.GaussianBlur(kernel_size=random.choice([3, 5, 7]))(image_tensor)
 
         target = {
             "boxes": boxes_t,
