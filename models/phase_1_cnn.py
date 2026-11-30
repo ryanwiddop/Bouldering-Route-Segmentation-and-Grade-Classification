@@ -1,3 +1,4 @@
+# CUDA_VISIBLE_DEVICES=2,3 NCCL_P2P_DISABLE=1 torchrun --standalone --nproc_per_node=2 models/phase_1_cnn.py
 import os
 import sys
 import json
@@ -127,7 +128,7 @@ def build_model(num_classes, min_size=TRAIN_MIN_SIZES, max_size=TRAIN_MAX_SIZE):
     return model
 
 
-def validate_loss(model, loader, device):
+def validate_loss(model, loader, device, distributed=False):
     was_training = model.training
     model.train()
     for module in model.modules():
@@ -139,13 +140,19 @@ def validate_loss(model, loader, device):
         for images, targets in loader:
             if not images or not targets:
                 continue
-            images = [image.to(device) for image in images]
-            targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+            images = [image.to(device, non_blocking=True) for image in images]
+            targets = [{k: v.to(device, non_blocking=True) for k, v in t.items()}
+                       for t in targets]
             with autocast(device_type=device.type, dtype=torch.float16,
                           enabled=device.type == "cuda"):
                 loss_dict = model(images, targets)
             total += float(sum(loss_dict.values()))
             count += 1
+
+    if distributed:
+        stats = torch.tensor([total, count], dtype=torch.float64, device=device)
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        total, count = stats[0].item(), int(stats[1].item())
 
     model.train(was_training)
     return total / max(count, 1)
@@ -168,7 +175,7 @@ def _ap_from_flags(sorted_tp, num_gt):
     return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
 
 
-def validate_map(model, loader, device, num_classes, iou_thresholds=tuple(np.arange(0.5, 1.0, 0.05))):
+def validate_map(model, loader, device, num_classes, iou_thresholds=tuple(np.arange(0.5, 1.0, 0.05)), distributed=False):
     was_training = model.training
     model.eval()
     per_class = {c: [] for c in range(1, num_classes)}
@@ -193,6 +200,11 @@ def validate_map(model, loader, device, num_classes, iou_thresholds=tuple(np.ara
                     ious = (np.stack([_iou_vec(b, g) for b in cb])
                             if len(cs) and len(g) else np.zeros((len(cs), len(g))))
                     bucket.append((len(g), cs, ious))
+
+    if distributed:
+        gathered = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, per_class)
+        per_class = {c: [b for part in gathered for b in part[c]] for c in per_class}
 
     aps = []
     for bucket in per_class.values():
@@ -444,8 +456,10 @@ def main():
     
     BATCH_SIZE = 16
     EVAL_BATCH_SIZE = 8
-    NUM_WORKERS = 8
-    NUM_EPOCHS = 45
+    NUM_WORKERS = 16
+    VAL_LOSS_EVERY = 5
+    NUM_EPOCHS = 70
+    MILESTONES = [45, 60]
 
     train_sampler = DistributedSampler(
         train_dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=False
@@ -458,15 +472,23 @@ def main():
         sampler=train_sampler,
         num_workers=NUM_WORKERS,
         collate_fn=collate_fn,
-        persistent_workers=True
+        persistent_workers=True,
+        pin_memory=True,
     )
+    # Per-epoch validation is sharded across ranks; matching is per-image, so splitting
+    # images and gathering the buckets is exact. Rank 0 keeps a full loader for the
+    # post-training evaluation, which it runs alone.
+    val_shard = torch.utils.data.Subset(
+        val_dataset, range(rank, len(val_dataset), world_size)
+    ) if distributed else val_dataset
     val_loader = DataLoader(
-        val_dataset,
+        val_shard,
         batch_size=EVAL_BATCH_SIZE,
         shuffle=False,
         num_workers=NUM_WORKERS,
         collate_fn=collate_fn,
-        persistent_workers=True
+        persistent_workers=True,
+        pin_memory=True,
     )
     
     num_classes = len(train_dataset.hold_type_to_idx) + 1
@@ -482,7 +504,7 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=1e-5)
     
     lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(
-        optimizer, milestones=[30, 40], gamma=0.1
+        optimizer, milestones=MILESTONES, gamma=0.1
     )
 
     scaler = GradScaler("cuda" if torch.cuda.is_available() else "cpu")
@@ -520,8 +542,9 @@ def main():
                 t_batch_got = time.perf_counter()
                 if not images or not targets:
                     continue
-                images  = [image.to(device) for image in images]
-                targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
+                images  = [image.to(device, non_blocking=True) for image in images]
+                targets = [{k: v.to(device, non_blocking=True) for k, v in t.items()}
+                           for t in targets]
 
                 optimizer.zero_grad(set_to_none=True)
                 with autocast(device_type="cuda", dtype=torch.float16):
@@ -557,12 +580,19 @@ def main():
                 
             loss_history.append(avg_train_loss)
 
+            run_val_loss = (epoch + 1) % VAL_LOSS_EVERY == 0 or epoch + 1 == NUM_EPOCHS
+            avg_val_loss = (
+                validate_loss(core_model, val_loader, device, distributed=distributed)
+                if run_val_loss else float("nan")
+            )
+            val_map = validate_map(core_model, val_loader, device, num_classes,
+                                   distributed=distributed)
+
             if is_main:
-                avg_val_loss = validate_loss(core_model, val_loader, device)
-                val_map = validate_map(core_model, val_loader, device, num_classes)
                 val_loss_history.append(avg_val_loss)
                 val_map_history.append(val_map)
-                best_val_loss = min(best_val_loss, avg_val_loss)
+                if run_val_loss:
+                    best_val_loss = min(best_val_loss, avg_val_loss)
                 improved = val_map > best_val_map
                 if improved:
                     best_val_map = val_map
@@ -602,6 +632,16 @@ def main():
             dist.destroy_process_group()
             return
     
+    if distributed:
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=EVAL_BATCH_SIZE,
+            shuffle=False,
+            num_workers=NUM_WORKERS,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+
     ckpt = torch.load(CHECKPOINT_PATH, map_location=device, weights_only=False)
     core_model.load_state_dict(ckpt["model_state_dict"])
     logger.info(f"Evaluating best checkpoint (epoch {ckpt['epoch']}, val_mAP@[.5:.95]={ckpt['val_map']:.4f}, val_loss={ckpt['val_loss']:.4f}) from {CHECKPOINT_PATH}")
