@@ -92,6 +92,8 @@ The per-window detection cap is raised to 500 so dense walls are not capped on r
 
 Matching is **class-aware**: a detection is a true positive only if its box IoU with a ground-truth hold is at least 0.5 *and* its predicted type is correct. Metrics are reported at a score threshold of 0.6. A **class-agnostic** matching pass is reported alongside, which separates "did it find the hold" from "did it type the hold correctly". mAP is COCO-style, averaged over IoU 0.50:0.95 and over classes.
 
+**Ignore regions.** Two validation walls contain real holds that were deliberately left unannotated: on `06.jpg` only the bouldering half was labelled (the top-rope section was not), and `27.jpg` has natural-rock holds, which have no hold type, plus a second wall visible in the background. Scoring these as false positives would penalize the model for finding real holds. `ignore_regions.json` marks those areas, drawn from the photos by annotation scope rather than around the model's errors, and a detection with at least half its mask inside one is neither a true nor a false positive. Raw numbers are saved alongside; `--ignore-regions ""` turns this off.
+
 ### Dataset
 
 Full-resolution walls are too large to train a detector on directly, so `prepare_tiles.py` cuts each wall into 800x800 tiles with a sliding window at 66% overlap. A hold is included in a tile if at least 35% of its bounding box falls inside the tile. Its polygon is clipped and translated into tile coordinates. Tiles with no qualifying holds are kept as negatives, so the model also trains on background (bare wall, mats, people, other walls).
@@ -118,19 +120,19 @@ Vertical flips are deliberately disabled, because walls have a consistent up dir
 
 ### Results
 
-Whole-wall evaluation on the 7 held-out walls (729 ground-truth objects), score threshold 0.6, IoU 0.5:
+Whole-wall evaluation on the 7 held-out walls (729 ground-truth objects), score threshold 0.6, IoU 0.5, with ignore regions (50 detections not scored: 38 on `06.jpg`, 12 on `27.jpg`):
 
 | Metric | Class-aware | Class-agnostic (localization only) |
 |---|---|---|
-| Precision | 0.765 | 0.909 |
+| Precision | 0.819 | 0.973 |
 | Recall | 0.793 | 0.942 |
-| F1 | 0.778 | 0.925 |
+| F1 | 0.806 | 0.958 |
 
 | Metric | Value |
 |---|---|
-| mAP@0.50 | 0.709 |
-| mAP@0.75 | 0.697 |
-| mAP@[.5:.95] | 0.665 |
+| mAP@0.50 | 0.719 |
+| mAP@0.75 | 0.705 |
+| mAP@[.5:.95] | 0.672 |
 | Type accuracy on found holds | 84.1% |
 | Mean matched box IoU | 0.945 |
 | Mean matched mask IoU | 0.931 |
@@ -138,15 +140,17 @@ Whole-wall evaluation on the 7 held-out walls (729 ground-truth objects), score 
 | Class | Val GT | AP@[.5:.95] |
 |---|---|---|
 | pocket | 18 | 0.857 |
-| foot | 228 | 0.735 |
-| volume | 39 | 0.726 |
-| jug | 163 | 0.710 |
-| pinch | 58 | 0.609 |
-| crimp | 109 | 0.592 |
-| sloper | 78 | 0.569 |
+| foot | 228 | 0.764 |
+| volume | 39 | 0.732 |
+| jug | 163 | 0.723 |
+| pinch | 58 | 0.611 |
+| crimp | 109 | 0.599 |
+| sloper | 78 | 0.570 |
 | edge | 36 | 0.521 |
 
-**Finding holds is mostly solved; typing them is the harder part.** Class-agnostic, the model finds 94% of holds with 91% precision, and the masks it produces are tight (0.93 mean mask IoU). Most of the drop from 0.925 to 0.778 F1 comes from type errors on holds it did find. The largest confusions are sloper predicted as jug (22), crimp predicted as foot (17), and foot/edge predicted as crimp/jug (7 each). These follow real ambiguities in the taxonomy:
+Without ignore regions, localization precision is 0.909 (F1 0.925), class-aware precision 0.765 (F1 0.778), and mAP@[.5:.95] 0.665. Recall is the same either way.
+
+**Finding holds is mostly solved; typing them is the harder part.** Class-agnostic, the model finds 94% of holds with 97% precision, and the masks it produces are tight (0.93 mean mask IoU). Most of the drop from 0.958 to 0.806 F1 comes from type errors on holds it did find. The largest confusions are sloper predicted as jug (22), crimp predicted as foot (17), and foot/edge predicted as crimp/jug (7 each). These follow real ambiguities in the taxonomy:
 
 - Jug vs sloper is a continuum, and the difference is often only visible in 3D.
 - Crimp vs foot depends on how the setter uses the hold, not only on what it looks like.
@@ -154,7 +158,7 @@ Whole-wall evaluation on the 7 held-out walls (729 ground-truth objects), score 
 
 AP is nearly flat from IoU 0.50 to 0.90 and falls off only at 0.95, which confirms that localization is not the bottleneck.
 
-The weakest wall is `06.jpg` (precision 0.51, recall 0.62). The other six fall between 0.69 and 0.91 on both.
+The weakest wall is `06.jpg` (class-aware precision 0.74, recall 0.62); its low recall comes from holds missed inside the labelled half, not from the unlabelled top-rope section. The other six fall between 0.77 and 0.91 on both.
 
 ## Phase 2: Route Segmentation
 
