@@ -1,9 +1,12 @@
 import colorsys
+import gzip
+import io
 import json
 import os
 import sys
 from collections import defaultdict
 
+import cv2
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -20,6 +23,8 @@ from sklearn.metrics import precision_recall_curve, average_precision_score
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from phase_2_xgboost import IOU_MATCH, OUT_DIR, macro_recovery
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data_preprocessing"))
+from prepare_pairwise import display_colours, extract_clab_from_ann
 
 IMAGE_DIR = "/home/public/rwiddop/images"
 FIG_DIR = f"{OUT_DIR}/report"
@@ -29,8 +34,6 @@ DPI = 200
 DIM = 0.70
 DESAT = 0.40
 FILL_ALPHA = 0.88
-MIN_TAG_PT = 4.0
-MAX_TAG_PT = 9.0
 VOLUME_CATEGORY_ID = 1
 HARD_COLOUR_FLOOR = 6.0
 HARD_SPATIAL = 6.0
@@ -95,6 +98,22 @@ def route_colour(k):
     return vivid(tint(SLOT[k % len(SLOT)], (0.0, -0.34, 0.34)[(k // len(SLOT)) % 3]))
 
 
+def wall_bytes(wall):
+    path = f"{IMAGE_DIR}/{wall}"
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            return f.read()
+    with gzip.open(path + ".gz") as f:
+        return f.read()
+
+
+def wall_holds(wall, anns):
+    raw = wall_bytes(wall)
+    lab = cv2.cvtColor(cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2Lab)
+    rows = [extract_clab_from_ann(a, lab) for a in anns]
+    return [dict(r, image_file=wall) for r in rows if r is not None]
+
+
 def label(route):
     return str(route)[:-2] if str(route).endswith(".0") else str(route)
 
@@ -150,15 +169,18 @@ class Data:
         self.pred = {w: {int(k): set(v) for k, v in d.items()} for w, d in res["predicted"].items()}
         self.matches = res["matches"]
         self.pairs = pd.read_csv(f"{OUT_DIR}/all_pairs_with_preds.csv")
-        self.holds = pd.read_csv("clab_data.csv").set_index("id")
 
         with open("annotations.json") as f:
             coco = json.load(f)
         file_of = {i["id"]: i["file_name"] for i in coco["images"]}
         self.polys = defaultdict(dict)
+        anns = defaultdict(list)
         for a in coco["annotations"]:
             self.polys[file_of[a["image_id"]]][a["id"]] = a["segmentation"]
+            anns[file_of[a["image_id"]]].append(a)
         self.walls = sorted(self.gt)
+        rows = Parallel(n_jobs=8)(delayed(wall_holds)(w, anns[w]) for w in self.walls)
+        self.holds = pd.DataFrame([r for wall in rows for r in wall]).set_index("id")
 
     def recovery(self, wall):
         return self.metrics["per_wall_recovery"][wall]
@@ -169,6 +191,11 @@ class Data:
     def colour_of_gt(self, wall):
         return {r: route_colour(k) for k, r in enumerate(self.gt_order(wall))}
 
+    def true_colour_of_gt(self, wall):
+        return display_colours({
+            route: tuple(self.holds.loc[[h for h in ids if h in self.holds.index], ["med_L", "med_a", "med_b"]].median())
+            for route, ids in self.gt[wall].items()})
+
     def pred_match(self, wall):
         """pred cluster index -> (gt route, iou), only for non-degenerate matches."""
         return {m["pred_ind"]: (m["gt_route"], m["iou"])
@@ -178,28 +205,6 @@ class Data:
         return {m["gt_route"]: (m["pred_ind"], m["iou"])
                 for m in self.matches[wall] if m["iou"] > 0}
 
-    def cohesion(self, wall, groups):
-        """Per hold: mean P(same route) against the other members of its own group."""
-        pairs = self.pairs[self.pairs["image_file"] == wall]
-        ids = sorted(set(pairs["i_id"]) | set(pairs["j_id"]))
-        index_of = {h: k for k, h in enumerate(ids)}
-        affinity = np.full((len(ids), len(ids)), np.nan)
-        rows = pairs["i_id"].map(index_of).to_numpy()
-        cols = pairs["j_id"].map(index_of).to_numpy()
-        probs = pairs["oof_probs"].to_numpy()
-        affinity[rows, cols] = probs
-        affinity[cols, rows] = probs
-
-        out = {}
-        for holds in groups.values():
-            members = [index_of[h] for h in holds if h in index_of]
-            for hold in holds:
-                if hold not in index_of:
-                    continue
-                others = [m for m in members if m != index_of[hold]]
-                out[hold] = float(np.mean(affinity[index_of[hold], others])) if others else np.nan
-        return out
-
     def cluster_of_hold(self, wall):
         return {h: k for k, holds in self.pred[wall].items() for h in holds}
 
@@ -207,39 +212,7 @@ class Data:
         return {h: r for r, holds in self.gt[wall].items() for h in holds}
 
 
-def tag_spec(outline, name, confidence, scale):
-    points = np.asarray(outline, dtype=float).reshape(-1, 2) / scale
-    text = name if confidence is None or np.isnan(confidence) else f"{name} {confidence:.0%}"
-    span = max(float(np.ptp(points[:, 0])), 1.0)
-    size = span / (0.62 * len(text)) * 72 / DPI
-    if size < MIN_TAG_PT and len(text) > len(name):
-        text, size = name, span / (0.62 * len(name)) * 72 / DPI
-    x, y = points.mean(axis=0)
-    return {"x": float(x), "y": float(y), "text": text,
-            "size": float(np.clip(size, MIN_TAG_PT, MAX_TAG_PT))}
-
-
-def place_tags(ax, tags):
-    """Nudge colliding hold tags apart, accounting for each tag's rendered size."""
-    px = DPI / 72.0
-    for _ in range(2):
-        order = sorted(range(len(tags)), key=lambda i: tags[i]["y"])
-        for a, i in enumerate(order):
-            one = tags[i]
-            for j in order[:a]:
-                two = tags[j]
-                gap_x = 0.31 * px * (one["size"] * len(one["text"]) + two["size"] * len(two["text"]))
-                gap_y = 0.68 * px * (one["size"] + two["size"])
-                if abs(one["x"] - two["x"]) < gap_x and abs(one["y"] - two["y"]) < gap_y:
-                    one["y"] = two["y"] + gap_y
-    for tag in tags:
-        ax.text(tag["x"], tag["y"], tag["text"], ha="center", va="center", zorder=6,
-                fontsize=tag["size"], fontweight="bold", color=INK,
-                path_effects=[pe.withStroke(linewidth=tag["size"] * 0.38, foreground="white")])
-
-
-def draw_masks(ax, polys, groups, colours, hatches, names, conf, scale):
-    tags = []
+def draw_masks(ax, polys, groups, colours, hatches, scale):
     for key, holds in groups.items():
         colour = colours[key]
         for hold in holds:
@@ -247,21 +220,18 @@ def draw_masks(ax, polys, groups, colours, hatches, names, conf, scale):
                 pts = np.asarray(poly, dtype=float).reshape(-1, 2) / scale
                 ax.add_patch(Polygon(pts, closed=True, linewidth=2.4,
                                      facecolor=(*mcolors.to_rgb(colour), FILL_ALPHA),
-                                     edgecolor=tint(colour, -0.55),
+                                     edgecolor="white" if np.mean(colour) < 0.3 else tint(colour, -0.55),
                                      hatch=hatches.get(key), zorder=3))
-            if polys.get(hold):
-                tags.append(tag_spec(polys[hold][0], names[key], conf.get(hold), scale))
-    place_tags(ax, tags)
 
 
 def fig_overlay(data, wall):
-    image = ImageOps.exif_transpose(Image.open(f"{IMAGE_DIR}/{wall}")).reduce(REDUCE)
+    image = ImageOps.exif_transpose(Image.open(io.BytesIO(wall_bytes(wall)))).reduce(REDUCE)
     pixels = np.asarray(image.convert("RGB"), dtype=float)
     grey = pixels.mean(axis=2, keepdims=True)
     image = ((pixels * (1 - DESAT) + grey * DESAT) * DIM).astype(np.uint8)
 
     polys = data.polys[wall]
-    colours = data.colour_of_gt(wall)
+    colours = data.true_colour_of_gt(wall)
     pred_match = data.pred_match(wall)
     recovery = data.recovery(wall)
     height, width = image.shape[:2]
@@ -287,23 +257,17 @@ def fig_overlay(data, wall):
         ax.set_ylim(height, 0)
         ax.axis("off")
 
-    draw_masks(axes[0], polys, data.gt[wall], colours, {},
-               {r: label(r) for r in data.gt[wall]},
-               data.cohesion(wall, data.gt[wall]), REDUCE)
+    draw_masks(axes[0], polys, data.gt[wall], colours, {}, REDUCE)
     axes[0].set_title(f"ground truth  —  {len(data.gt[wall])} routes", loc="left")
 
-    pred_colours, hatches, names = {}, {}, {}
+    pred_colours, hatches = {}, {}
     for k in data.pred[wall]:
         if k in pred_match:
-            route, iou = pred_match[k]
-            pred_colours[k] = colours[route]
-            names[k] = label(route)
+            pred_colours[k] = colours[pred_match[k][0]]
         else:
             pred_colours[k] = mcolors.to_rgb(MUTED)
             hatches[k] = "///"
-            names[k] = "?"
-    draw_masks(axes[1], polys, data.pred[wall], pred_colours, hatches, names,
-               data.cohesion(wall, data.pred[wall]), REDUCE)
+    draw_masks(axes[1], polys, data.pred[wall], pred_colours, hatches, REDUCE)
     axes[1].set_title(
         f"predicted  —  {len(data.pred[wall])} clusters, "
         f"recovery@{IOU_MATCH} = {recovery:.3f}", loc="left")
@@ -311,13 +275,11 @@ def fig_overlay(data, wall):
     missed = [label(m["gt_route"]) for m in data.matches[wall] if m["iou"] < IOU_MATCH]
     fig.suptitle(f"{wall}  ·  route segmentation, threshold {data.threshold:.2f}",
                  x=0.0, y=1.0, ha="left", va="bottom", fontsize=13, fontweight="bold")
-    fig.text(0.0, -0.01,
-             "Colour identifies a ground-truth route; each predicted cluster is drawn in the colour of the "
-             "route it was matched to,\nso a colour that changes between panels is a segmentation error. "
-             "Every hold is tagged with the route it belongs to and that hold's mean P(same route) against the "
-             "rest of its own\ngroup — the quantity average linkage clusters on, so a low percentage marks a "
-             "hold the model only weakly binds.\nIn the lower panel \"?\" is a cluster matching no "
-             "ground-truth route.\nMissed routes: " + (", ".join(missed) if missed else "none"),
+    fig.text(0.0, min(box[1] for box in boxes) - 0.012,
+             "Each ground-truth route is filled with its measured hold hue, exaggerated and pushed apart from "
+             "similar hues; each predicted cluster\ntakes the colour of the route it was matched to, so a colour that changes "
+             "between panels is a segmentation error.\nHatched grey is a cluster matching no ground-truth route."
+             "\nMissed routes: " + (", ".join(missed) if missed else "none"),
              ha="left", va="top", fontsize=8.5, color=INK_2)
     save(fig, f"w1_overlay_{wall.replace('.jpg', '')}")
 
