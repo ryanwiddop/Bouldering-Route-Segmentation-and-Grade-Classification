@@ -6,6 +6,7 @@ import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.patches
 import matplotlib.ticker
 import numpy as np
 import matplotlib.patheffects as pe
@@ -101,6 +102,50 @@ def fig_stage_summary(out, s):
              "Error bars: 95% wall-bootstrap interval.", fontsize=9, color=INK_2)
     fig.tight_layout()
     save(fig, out, "stage_summary.png")
+
+
+def fig_pipeline_falloff(out, s):
+    s1, s2, s3 = s["stage_1"], s["stage_2"], s["stage_3"]
+    stages = [
+        ("1 · Hold detection", "F1, IoU ≥ 0.5", None, s1["localization"]["f1"], f"n={s1['n_gt']} holds"),
+        ("2 · Route segmentation", f"routes recovered, IoU ≥ {s['route_iou']}", s2["gt_holds"]["micro"],
+         s2["pipeline"]["micro"], f"n={s2['pipeline']['n_routes']} routes"),
+        ("3 · Grade prediction", "grade within ±1 V", s3["gt_routes"]["all"]["within_1"],
+         s3["pipeline"]["matched"]["within_1"], f"n={s3['pipeline']['matched']['n']} recovered routes"),
+    ]
+    fig, ax = plt.subplots(figsize=(8.5, 4.6))
+    w = 0.34
+    for i, (name, metric, ideal, real, n) in enumerate(stages):
+        xr = i + (w / 2 if ideal is not None else 0)
+        if ideal is not None:
+            xi = i - w / 2
+            ax.bar(xi, ideal, width=w - 0.02, color=BLUE, alpha=0.35)
+            ax.text(xi, ideal + 0.02, f"{ideal:.0%}", ha="center", va="bottom", fontsize=10, color=INK_2)
+            d = (real - ideal) * 100
+            top = max(ideal, real) + 0.1
+            ax.plot([xi, xi, xr, xr], [ideal + 0.085, top, top, real + 0.085], color=INK_2, lw=0.9)
+            ax.text(i, top + 0.012, f"{d:+.1f} pts".replace("-", "−"), ha="center", va="bottom", fontsize=10,
+                    fontweight="bold", color=INK)
+        ax.bar(xr, real, width=w - 0.02, color=ORANGE)
+        ax.text(xr, real + 0.02, f"{real:.0%}", ha="center", va="bottom", fontsize=11, fontweight="bold")
+        ax.text(i, -0.05, name, ha="center", va="top", fontsize=11, fontweight="bold")
+        ax.text(i, -0.12, f"{metric}\n{n}", ha="center", va="top", fontsize=9, color=INK_2, linespacing=1.4)
+    ax.set_ylim(0, 1.2)
+    ax.set_xlim(-0.6, len(stages) - 0.4)
+    ax.set_xticks([])
+    ax.spines["left"].set_visible(False)
+    ax.spines["bottom"].set_color(MUTED)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
+    ax.yaxis.grid(True)
+    ax.set_axisbelow(True)
+    ax.tick_params(axis="y", length=0)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0, decimals=0))
+    ax.legend(handles=[matplotlib.patches.Patch(color=BLUE, alpha=0.35, label="fed human labels"),
+                       matplotlib.patches.Patch(color=ORANGE, label="fed previous stage's output")],
+              loc="upper right", bbox_to_anchor=(1, 1.08), ncol=2, fontsize=9.5)
+    ax.set_title("Accuracy through the pipeline, 7 held-out walls", pad=22)
+    fig.tight_layout()
+    save(fig, out, "pipeline_falloff.png")
 
 
 def fig_funnel(out, funnel):
@@ -398,6 +443,7 @@ def render_all(out, summary, rec_gt, rec_pred, tables, gt_coco, pred_coco, gt_ro
                routes_on_pred, translate, hold_matches, val_walls, img_dir):
     os.makedirs(os.path.join(out, "walls"), exist_ok=True)
     fig_stage_summary(out, summary)
+    fig_pipeline_falloff(out, summary)
     fig_funnel(out, summary["funnel"])
     fig_hold_confusion(out, summary["stage_1"])
     fig_per_wall(out, summary["stage_2"], {w: len(gt_routes_anns[w]) for w in val_walls})

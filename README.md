@@ -24,10 +24,10 @@ flowchart TD
     H -.-> J[Segmented Routes]
     C & J -->|phase_3.py| L((Phase 3 Model))
     L -.-> M[Route Grades]
-    I -. not yet connected .-> G
+    I -->|run_pipeline.py| H
 ```
 
-Each stage is currently trained on ground-truth inputs: phase 2 uses the annotated hold masks rather than phase 1's predictions, and phase 3 grades routes built from those annotated masks. Connecting phase 1's output to phase 2 is the remaining integration step (see [Overall Pipeline Metrics](#overall-pipeline-metrics)).
+Each stage is trained on ground-truth inputs: phase 2 learns from the annotated hold masks, and phase 3 learns from the annotated routes. `run_pipeline.py` chains the three stages so that a raw wall photo goes in and graded routes come out, and it measures how much accuracy is lost when each stage is fed the previous stage's predictions instead of human labels (see [Overall Pipeline Metrics](#overall-pipeline-metrics)).
 
 ## Dataset
 
@@ -314,6 +314,8 @@ Leave-one-wall-out, 181 ground-truth routes:
 | Ridge | 23.2% | 61.9% | 1.41 | 0.669 |
 | **XGBoost** | **30.4%** | **71.8%** | **1.14** | **0.766** |
 
+95% wall-bootstrap intervals for XGBoost (2000 resamples of the 34 walls): exact 23-38%, within 1 64-80%, MAE 0.96-1.31. `phase_3_eval.py` produces these numbers, the per-grade breakdown and the figures, reusing `phase_3.py`'s functions unchanged.
+
 XGBoost on phase 2's predicted routes:
 
 | Routes graded | n | Exact | Within 1 | MAE | QWK |
@@ -328,23 +330,91 @@ Most important features: `n_jug` (24.8%), `frac_jug` (8.6%), `n_holds`, `hand_ar
 
 The features behave as climbers would expect. The number of jugs is the strongest signal, because easy routes are mostly jugs. Next come the smallest hand hold and the longest move: hard routes have small holds and long reaches.
 
-The confusion matrix shows **regression to the mean** at both ends. V0- routes are mostly predicted as V1, and V8+ routes are mostly predicted as V6-V7. This is expected from a regressor trained on 16 to 26 examples per grade.
+The confusion matrix shows **regression to the mean** at both ends. Easy routes are graded too hard and hard routes too easy, while the middle grades are nearly unbiased:
+
+| True grade | V0- | V1 | V2 | V3 | V4 | V5 | V6 | V7 | V8+ |
+|---|---|---|---|---|---|---|---|---|---|
+| Routes | 17 | 17 | 20 | 22 | 21 | 26 | 17 | 16 | 25 |
+| Mean error (grades) | +0.76 | +1.35 | +0.95 | +0.64 | +0.19 | +0.12 | -0.53 | -1.56 | -1.60 |
+
+This is expected from a regressor trained on 16 to 26 examples per grade. V8+ routes are predicted as V6 on average, and V0- as V1.
 
 Grading phase 2's routes instead of the annotated ones costs almost nothing (QWK 0.766 to 0.743). On the well-segmented routes it scores slightly *higher*, likely because cleanly segmented routes are also the easier, less ambiguous ones. So the phase 2 to phase 3 handoff is not a bottleneck.
 
 ## Overall Pipeline Metrics
 
-**Phase 2 to phase 3** is measured end to end above. Grading phase 2's leave-one-wall-out route predictions gives 71.4% within one grade (QWK 0.743), against 71.8% (QWK 0.766) on the annotated routes.
+Every phase 2 and phase 3 number above uses annotated hold masks and types. `run_pipeline.py evaluate` runs the full pipeline on raw photos instead, so each stage receives the previous stage's predictions.
 
-**Phase 1 to phase 2 is not connected yet.** Phase 1 outputs COCO-format hold predictions, and the remaining step is a script that turns one wall's predictions into pairwise rows, calls `predict_routes_per_wall`, and passes the routes to phase 3. Every phase 2 and phase 3 number above uses **annotated hold masks and types**. Running on phase 1's predictions will be lower: predicted masks shift each hold's colour statistics and position, and type errors feed straight into phase 3, whose strongest feature is the jug count.
+### Setup
+
+- **Walls.** The 7 phase 1 validation walls (`06, 13, 16, 20, 21, 27, 32`), the only walls phase 1 never trained on.
+- **No leakage.** Phase 2 and phase 3 are refit on the other 27 walls inside the run. The saved phase 2 model has seen every wall, so it is not used here. Only its feature order and route threshold (0.30) are reused. That threshold was chosen on leave-one-wall-out predictions over all 34 walls, but recovery barely depends on it (choosing it without the held-out wall gives the same result in phase 2).
+- **Holds to pairs.** Phase 1's masks are converted to COCO polygons and go through the same feature code used in training (`prepare_pairwise.py` for pairs, `phase_3.py` for route features). Nothing is re-implemented for inference.
+- **Scoring predicted routes.** Predicted holds are matched to annotated holds one-to-one (Hungarian, mask IoU >= 0.5). A predicted hold with no match counts as a wrong extra hold in whichever route it joins, and an annotated hold phase 1 missed stays in its true route, so both kinds of detection error lower route IoU. Routes are then scored exactly as in phase 2 (recovery at IoU >= 0.8).
+- **Ignore regions** are applied as in phase 1 (50 detections on `06.jpg` and `27.jpg`). They still go through clustering, but are not counted against any route.
+- **Intervals.** Brackets are 95% wall-bootstrap intervals (2000 resamples). With only 7 walls they are wide.
+
+### Results
+
+| Stage | Fed human labels | Fed previous stage's output | Change |
+|---|---|---|---|
+| 1. Hold detection (localization F1) | - | 95.3% | - |
+| 2. Route recovery @0.8 IoU, micro | 90.5% (57 / 63) | 74.6% (47 / 63) | **-15.9 pts** |
+| 3. Grade within 1 | 73.5% (n = 34) | 72.4% (n = 29 recovered routes) | -1.1 pts |
+
+**Stage 1.** 729 labelled holds, 706 detections, 684 matched. Localization precision / recall / F1 96.9% / 93.8% / 95.3%; with the hold type also required to be correct, 81.7% / 79.1% / 80.4%. Type accuracy on matched holds is 84.4% and the median mask IoU is 0.943. (These match the phase 1 results above, apart from small differences from matching on mask IoU instead of box IoU.)
+
+**Stage 2.**
+
+| Input holds | Macro | Micro | Recovered | Median IoU | Split | Merged |
+|---|---|---|---|---|---|---|
+| Human-labelled | 91.0% [87-97%] | 90.5% [84-97%] | 57 / 63 | 1.000 | 11 | 10 |
+| Detected (phase 1) | 75.6% [63-86%] | 74.6% [63-86%] | 47 / 63 | 1.000 | 8 | 10 |
+
+| Wall | 06 | 13 | 16 | 20 | 21 | 27 | 32 |
+|---|---|---|---|---|---|---|---|
+| Human-labelled holds | 0.88 | 1.00 | 1.00 | 0.85 | 1.00 | 0.75 | 0.90 |
+| Detected holds | 0.50 | 1.00 | 1.00 | 0.77 | 0.80 | 0.63 | 0.60 |
+
+**Stage 3** (XGBoost, trained on the 147 graded routes of the 27 training walls):
+
+| Routes graded | n | Exact | Within 1 | MAE | QWK |
+|---|---|---|---|---|---|
+| Baseline (median grade), labelled routes | 34 | 8.8% | 35.3% [24-47%] | 2.24 | 0.000 |
+| Labelled routes | 34 | 29.4% | 73.5% [54-94%] | 1.15 | 0.765 |
+| Phase 2 routes on labelled holds, IoU >= 0.8 | 33 | 36.4% | 78.8% [62-97%] | 1.00 | 0.792 |
+| **Full pipeline, IoU >= 0.8** | **29** | **31.0%** | **72.4% [54-92%]** | **1.10** | **0.770** |
+| Full pipeline, any overlap | 33 | 33.3% | 69.7% [50-91%] | 1.15 | 0.754 |
+
+**Route funnel.** Of the 34 gradeable routes on the 7 walls, 30 have at least 80% of their holds detected, 29 are recovered as a route at IoU >= 0.8, and 21 are graded within one grade.
+
+### Interpretation
+
+**The main loss is between detection and segmentation.** Feeding phase 2 detected holds instead of labelled ones costs about 16 points of route recovery, the largest drop anywhere in the pipeline. A route only clears 0.8 IoU if nearly all its holds are found and few extra holds join it, so a 94% hold recall compounds across the 10 or so holds of a route.
+
+**`06.jpg` accounts for much of that drop** (0.88 to 0.50). It has 18 holds missed inside its labelled half (recall 0.82). Its unlabelled top-rope section is not the cause: route recovery is the same (47 / 63) with or without ignore regions, because no ignored detection was clustered into a labelled route.
+
+**Grading barely degrades on routes that survive.** On recovered routes the full pipeline is 72.4% within one grade, against 73.5% on the annotated routes, despite type errors in phase 1. So once a route is segmented correctly, detection noise in its holds does little harm to its grade.
+
+**These 7 walls are easier than average.** With labelled holds they reach 90.5% route recovery, against 83.1% (macro) leave-one-wall-out over all 34 walls. The 74.6% end-to-end figure should be compared with the 90.5% on the same walls, not with 83.1%.
+
+### Output
+
+`run_pipeline.py evaluate` writes to `models/figures/pipeline/`: `summary.md` / `summary.json`, per-route CSVs, the predicted holds and routes as COCO (`pred_coco.json`), summary figures (`pipeline_falloff.png`, `stage_summary.png`, `route_funnel.png`, `per_wall_recovery.png`, `route_iou_curve.png`, `hold_confusion.png`, `grade_confusion.png`), a labelled-versus-predicted overlay per wall in `walls/`, and step-by-step images per wall (input, holds, routes, grades) in `stages/`. Phase 1 detections are cached in `detections/`; `--redetect` reruns them.
+
+`run_pipeline.py predict IMG ...` runs the shipped models on new photos: the saved phase 1 and phase 2 checkpoints, and a phase 3 grader fit on all 181 graded routes (it has no saved checkpoint and refits in seconds). It writes `pred_coco.json`, with `route_id` and `route_grade` attributes on each hold so the result can be opened in CVAT, plus an overlay per image.
 
 ## Repository Layout
 
 ```
+run_pipeline.py          end-to-end runner: evaluate on the 7 val walls, or predict on new photos
+pipeline_figures.py      pipeline figures and shared plot styling
 data_preprocessing/
   ann_preprocessor.py    clean and validate the CVAT COCO export
+  ignore_regions.py      load ignore regions and drop detections inside them
   prepare_tiles.py       tile walls into phase 1 train/val COCO (wall-level split)
   prepare_pairwise.py    per-hold Lab / hue features -> within-wall pair table
+  pairwise_figures.py    figures of the pairwise dataset
   prepare_crops.py       per-hold square crops + crop-level COCO (for a future hold-crop model)
   prepare_tabular.py     alternative route-level feature table (96 columns) for grading
 datasets/
@@ -357,6 +427,7 @@ models/
   phase_2_xgboost.py     pairwise scorer, LOWO evaluation, clustering, inference API
   phase_2_figures.py     phase 2 figures
   phase_3.py             grade regression, LOWO evaluation on GT and phase 2 routes
+  phase_3_eval.py        phase 3 metrics with bootstrap intervals, per-grade breakdown, figures
 ```
 
 Images (`/home/public/rwiddop/images/`), derived datasets, checkpoints and figures are not tracked in git.
@@ -381,7 +452,14 @@ python models/phase_2_figures.py
 
 # phase 3 (reads models/figures/phase_2/predicted_routes.json)
 python models/phase_3.py
+python models/phase_3_eval.py
+
+# full pipeline (needs phase_1.pt and the phase 2 checkpoint in models/checkpoints/)
+python run_pipeline.py evaluate                 # 7 val walls -> models/figures/pipeline/
+python run_pipeline.py predict wall1.jpg ...    # new photos -> models/figures/pipeline/predict/
 ```
+
+Both `phase_1_eval.py` and `run_pipeline.py evaluate` read `/home/public/rwiddop/ignore_regions.json` by default; pass `--ignore-regions ""` to score every detection.
 
 `NCCL_P2P_DISABLE=1` is required on the department GPU machine, where multi-GPU training otherwise hangs.
 
