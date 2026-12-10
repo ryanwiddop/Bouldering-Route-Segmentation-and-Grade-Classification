@@ -98,6 +98,46 @@ def extract_clab_from_ann(ann, lab_image):
     }
 
 
+def display_colours(labs, min_chroma=10.0, max_gap=60.0):
+    import colorsys
+    keys = list(labs)
+    lab = np.array([labs[k] for k in keys], dtype=float).reshape(-1, 3)
+    da, db = lab[:, 1] - 128.0, lab[:, 2] - 128.0
+    chromatic = np.hypot(da, db) >= min_chroma
+    out = {}
+
+    idx = np.flatnonzero(chromatic)
+    if len(idx):
+        angle = np.arctan2(db[idx], da[idx])
+        px = np.stack([np.full(len(idx), 160.0), 128 + 70 * np.cos(angle), 128 + 70 * np.sin(angle)], axis=1)
+        rgb = cv2.cvtColor(px.clip(0, 255).astype(np.uint8)[None], cv2.COLOR_Lab2RGB)[0] / 255.0
+        hue = np.array([colorsys.rgb_to_hsv(*c)[0] * 360 for c in rgb])
+        gap = min(max_gap, 360.0 / len(idx))
+        for _ in range(500):
+            order = np.argsort(hue)
+            moved = False
+            for n in range(len(order) if len(order) > 1 else 0):
+                i, j = order[n], order[(n + 1) % len(order)]
+                d = (hue[j] - hue[i]) % 360
+                if d < gap - 1e-6:
+                    hue[i] = (hue[i] - (gap - d) / 2) % 360
+                    hue[j] = (hue[j] + (gap - d) / 2) % 360
+                    moved = True
+            if not moved:
+                break
+        for k, h in zip(idx, hue):
+            out[keys[k]] = colorsys.hsv_to_rgb(h / 360, 0.95, 1.0)
+
+    idx = np.flatnonzero(~chromatic)
+    if len(idx) == 1:
+        L = lab[idx[0], 0]
+        out[keys[idx[0]]] = (0.97,) * 3 if L > 150 else (0.1,) * 3 if L < 90 else (0.55,) * 3
+    elif len(idx):
+        for k, v in zip(idx[np.argsort(lab[idx, 0])], np.linspace(0.08, 0.97, len(idx))):
+            out[keys[k]] = (float(v),) * 3
+    return out
+
+
 def circular_emd(a, b):
     c = np.cumsum(a - b)
     return float(np.abs(c - np.median(c)).sum())

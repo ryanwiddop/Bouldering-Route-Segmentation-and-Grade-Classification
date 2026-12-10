@@ -6,6 +6,10 @@ predicted hold type equals the GT type and box IoU clears the threshold. mAP is
 the mean of per-class APs, so a class the model never gets right drags the mean
 down even if localization is perfect.
 
+Predictions inside an ignore region (ignore_regions.py: unannotated top-rope sections,
+background walls, natural rock) are dropped before scoring, so they are neither TP nor
+FP. The metrics without them are reported alongside. --ignore-regions "" disables.
+
 By default only the held-out val walls are scored, using the same wall-level
 split as prepare_tiles.py (seed 42). Volumes stay in every pool but are also
 reported on their own, since they are much larger than holds and otherwise
@@ -41,6 +45,7 @@ for _p in (HERE, PROJECT_ROOT):
 from models.phase_1_cnn import box_iou, load_model, tiled_predict
 from datasets.whole_wall_dataset import WholeWallDataset, collate_fn
 from data_preprocessing.prepare_tiles import split_walls
+from data_preprocessing import ignore_regions as ir
 
 DEFAULT_CKPT = os.path.join(HERE, "checkpoints/phase_1.pt")
 DEFAULT_IMG_DIR = "/home/public/rwiddop/images/"
@@ -92,6 +97,7 @@ def parse_args():
     p.add_argument("--tile-score-threshold", type=float, default=0.05)
     p.add_argument("--nms-iou", type=float, default=0.5)
     p.add_argument("--device", default=None)
+    p.add_argument("--ignore-regions", default=ir.IGNORE_REGIONS_PATH)
     return p.parse_args()
 
 
@@ -244,7 +250,8 @@ def mask_iou_local(pred_mask_entry, gt_polygon, pred_box, img_size, pad=8):
 
 
 def visualize_wall(image_pil, gt_boxes, gt_labels, gt_polygons, pred_boxes, pred_labels,
-                   pred_scores, pred_masks, idx_to_name, score_threshold, output_path, title=""):
+                   pred_scores, pred_masks, idx_to_name, score_threshold, output_path, title="",
+                   ignore_polygons=()):
     base = image_pil.convert("RGBA").copy()
     W, H = base.size
 
@@ -269,6 +276,8 @@ def visualize_wall(image_pil, gt_boxes, gt_labels, gt_polygons, pred_boxes, pred
     except IOError:
         font = ImageFont.load_default()
 
+    for poly in ignore_polygons:
+        draw.polygon([tuple(p) for p in poly], fill=(128, 128, 128, 90), outline=(255, 255, 0, 255), width=6)
     for xs, ys in gt_polygons:
         draw.polygon(list(zip(xs, ys)), outline=(0, 255, 0, 255))
     for bx, lb in zip(gt_boxes, gt_labels):
@@ -290,11 +299,21 @@ def visualize_wall(image_pil, gt_boxes, gt_labels, gt_polygons, pred_boxes, pred
 
     plt.figure(figsize=(16, 12))
     plt.imshow(composited)
-    plt.title(title + "  |  green=GT, red=pred")
+    plt.title(title + "  |  green=GT, red=pred, yellow=ignore region")
     plt.axis("off")
     plt.tight_layout()
     plt.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close()
+
+
+def drop_ignored(rec):
+    keep = ~rec["pred_ignore"]
+    out = dict(rec)
+    for k in ("pred_boxes", "pred_scores", "pred_labels"):
+        out[k] = rec[k][keep]
+    out["pred_masks"] = [m for m, k in zip(rec["pred_masks"], keep.tolist()) if k]
+    out["n_ignored_scores"] = rec["pred_scores"][rec["pred_ignore"]]
+    return out
 
 
 def select_walls(coco_json, which, val_frac, seed):
@@ -393,6 +412,7 @@ def score_at_threshold(per_image, class_ids, score_threshold, iou_threshold,
             "gt_count": int(len(gb)),
             "pred_count_raw": int(len(rec["pred_boxes"])),
             "pred_count_kept": int(keep.sum()),
+            "ignored": int((rec["n_ignored_scores"] >= score_threshold).sum()),
             "tp": int(n_tp),
             "fp": int(len(matches) - n_tp),
             "fn": int(len(gb) - n_tp),
@@ -531,6 +551,7 @@ def main():
                 args.tile_size, args.tile_overlap, args.nms_iou, args.tile_score_threshold)
     logger.info("Op point  : score>=%.2f  IoU>=%.2f  max_dets=%d",
                 args.score_threshold, args.iou_threshold, args.max_detections)
+    logger.info("Ignore    : %s", args.ignore_regions or "disabled")
     logger.info("Device    : %s", device)
     logger.info("Classes   : %s", hold_type_to_idx)
     logger.info("=" * 80)
@@ -560,6 +581,10 @@ def main():
         logger.error("No walls to evaluate. Aborting.")
         return
 
+    regions = ir.load(args.ignore_regions)
+    for w in sorted(set(regions) & found):
+        logger.info("Ignore regions on %s: %d polygon(s)", w, len(regions[w]))
+
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0, collate_fn=collate_fn)
     n_gt = sum(len(dataset.coco.getAnnIds(imgIds=i)) for i in dataset.image_ids)
     logger.info("Dataset: %d walls, %d GT annotations", len(dataset), n_gt)
@@ -582,8 +607,20 @@ def main():
                 volume_label=hold_type_to_idx.get(VOLUME_NAME),
             )
 
+            polys = regions.get(target["filename"], [])
+            mask = ir.region_mask(polys, W, H) if polys else None
+            pred_ignore = np.array([ir.is_ignored(mask, x0, y0, local)
+                                    for x0, y0, local in pred["masks"]], dtype=bool)
+            if mask is not None:
+                for xs, ys in target["polygons"]:
+                    if ir.is_ignored(mask, *ir.polygon_local(np.column_stack([xs, ys]))):
+                        logger.warning("%s: a GT hold lies inside an ignore region "
+                                       "(region drawn too large?)", target["filename"])
+
             per_image.append({
                 "filename": target["filename"], "image_size": (W, H),
+                "ignore_polygons": polys,
+                "pred_ignore": pred_ignore,
                 "gt_boxes": target["boxes"].numpy(),
                 "gt_labels": target["labels"].numpy(),
                 "gt_polygons": target["polygons"],
@@ -595,6 +632,14 @@ def main():
             })
 
     logger.info("Inference done in %.1fs across %d walls", time.perf_counter() - t0, len(per_image))
+
+    per_image_raw = [dict(r, n_ignored_scores=np.array([])) for r in per_image]
+    per_image = [drop_ignored(r) for r in per_image]
+    for r in per_image:
+        n = int((r["n_ignored_scores"] >= args.score_threshold).sum())
+        if n:
+            logger.info("%s: %d prediction(s) at score>=%.2f inside ignore regions, not scored",
+                        r["filename"], n, args.score_threshold)
 
     class_ids = sorted(idx_to_name)
     volume_id = hold_type_to_idx.get(VOLUME_NAME)
@@ -687,6 +732,30 @@ def main():
         logger.info("mAP@[.5:.95] volume only = %.4f", mean_over_classes([volume_id]))
     logger.info("-" * 72)
 
+    raw_stats, raw_cm, _ = score_at_threshold(
+        per_image_raw, class_ids, args.score_threshold, args.iou_threshold, with_mask_iou=False)
+    raw_ap = compute_per_class_ap(per_image_raw, iou_range_coco, class_ids)
+    raw_loc = summarise_localization(raw_cm, n_cls)
+    raw_all = summarise_group(raw_stats, class_ids)
+    without_ignore = {
+        "localization": raw_loc,
+        "all_classes": raw_all,
+        "mAP@0.50": nanmean([raw_ap[c][0.5] for c in class_ids]),
+        "mAP@[.5:.95]": nanmean([nanmean([raw_ap[c][t] for t in iou_range_coco]) for c in class_ids]),
+    }
+    logger.info("Effect of ignore regions (%d predictions dropped at operating point):",
+                raw_loc["spurious"] - loc_fp)
+    logger.info("  %-22s %10s %10s", "", "raw", "ignored")
+    for label, a, b in (("localization P", raw_loc["precision"], loc_precision),
+                        ("localization R", raw_loc["recall"], loc_recall),
+                        ("localization F1", raw_loc["f1"], loc_f1),
+                        ("class-aware P", raw_all["precision"], overall["precision"]),
+                        ("class-aware F1", raw_all["f1"], overall["f1"]),
+                        ("mAP@0.50", without_ignore["mAP@0.50"], map50),
+                        ("mAP@[.5:.95]", without_ignore["mAP@[.5:.95]"], map_coco)):
+        logger.info("  %-22s %10.4f %10.4f", label, a, b)
+    logger.info("-" * 72)
+
     figdir = args.output_dir
 
     logger.info("Saving per-image overlays...")
@@ -704,6 +773,7 @@ def main():
             output_path=out_path,
             title=(f"{rec['filename']}  GT={len(rec['gt_boxes'])}  "
                    f"Pred(>={args.score_threshold})={int((rec['pred_scores'] >= args.score_threshold).sum())}"),
+            ignore_polygons=rec["ignore_polygons"],
         )
 
     plt.figure(figsize=(9, 7))
@@ -873,6 +943,7 @@ def main():
                 for c in class_ids
             },
         },
+        "without_ignore_regions": without_ignore,
         "threshold_sweep": sweep_rows,
         "per_image": per_img_stats,
         "config": {
@@ -888,6 +959,8 @@ def main():
             "nms_iou": args.nms_iou,
             "tile_score_threshold": args.tile_score_threshold,
             "max_detections_per_img": args.max_detections,
+            "ignore_regions": args.ignore_regions,
+            "ignore_regions_walls": sorted(set(regions) & found),
             "device": str(device),
             "num_classes": num_classes,
             "hold_type_to_idx": hold_type_to_idx,
